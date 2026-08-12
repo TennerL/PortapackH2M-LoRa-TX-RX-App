@@ -1,0 +1,19 @@
+Start testing: Aug 12 18:26 CEST
+----------------------------------------------------------
+1/1 Testing: lora_core_tests
+1/1 Test: lora_core_tests
+Command: "/Users/tenno/App/build/lora_core_tests"
+Directory: /Users/tenno/App/build
+"lora_core_tests" start time: Aug 12 18:26 CEST
+Output:
+----------------------------------------------------------
+all LoRa core tests passed
+<end of output>
+Test time =   0.42 sec
+----------------------------------------------------------
+Test Passed.
+"lora_core_tests" end time: Aug 12 18:26 CEST
+"lora_core_tests" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Aug 12 18:26 CEST

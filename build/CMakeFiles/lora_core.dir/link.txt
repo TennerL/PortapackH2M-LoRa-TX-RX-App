@@ -1,0 +1,2 @@
+/Library/Developer/CommandLineTools/usr/bin/ar qc liblora_core.a CMakeFiles/lora_core.dir/src/lora_core.cpp.o
+/Library/Developer/CommandLineTools/usr/bin/ranlib liblora_core.a

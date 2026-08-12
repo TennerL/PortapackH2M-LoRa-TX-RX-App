@@ -1,0 +1,6 @@
+/Users/tenno/App/build/CMakeFiles/lora_core.dir
+/Users/tenno/App/build/CMakeFiles/lora_lab_cli.dir
+/Users/tenno/App/build/CMakeFiles/lora_core_tests.dir
+/Users/tenno/App/build/CMakeFiles/test.dir
+/Users/tenno/App/build/CMakeFiles/edit_cache.dir
+/Users/tenno/App/build/CMakeFiles/rebuild_cache.dir
