@@ -22,7 +22,12 @@ uint8_t fec_nibble(uint8_t word, uint8_t rdd, uint8_t* error_distance = nullptr)
     const uint8_t mask = static_cast<uint8_t>((uint16_t{1} << (4+rdd))-1);
     uint8_t best=word&15, best_distance=9;
     for (uint8_t n=0;n<16;++n) {
-        uint8_t encoded=hamming84(n);
+        // LoRa CR 4/5 is not a truncation of the CR 4/8 Hamming code.
+        // Its fifth bit is even parity across all four data bits.
+        uint8_t encoded = rdd == 1
+            ? static_cast<uint8_t>(n | (((((n >> 0) ^ (n >> 1) ^
+                                            (n >> 2) ^ (n >> 3)) & 1)) << 4))
+            : hamming84(n);
         if (rdd < 4) encoded &= mask;
         uint8_t diff=static_cast<uint8_t>((word^encoded)&mask), distance=0;
         while (diff) { distance += diff&1; diff >>= 1; }
@@ -207,7 +212,7 @@ void LoRaRxProcessor::finish_symbol() {
 
     const int rel = distance(up_bin, preamble_bin_, nbin);
     switch (state_) {
-        case State::Sync0:
+        case State::Sync0: {
             // The first complete window after the timing correction is still
             // a programmable preamble symbol.  It supplies the new CFO-only
             // bin reference; the old bin also contained the original timing
@@ -218,15 +223,19 @@ void LoRaRxProcessor::finish_symbol() {
                 break;
             }
             if (std::abs(rel) <= 2) break; // remaining programmable preamble
-            if (std::abs(std::abs(rel) - 8) <= 2) {
+            const int sync0 = static_cast<int>((sync_word_ >> 4) & 0x0f) * 8;
+            if (std::abs(std::abs(rel) - sync0) <= 2) {
                 symbol_sign_ = rel < 0 ? -1 : 1;
                 state_ = State::Sync1;
             } else { diagnostic(1, rel, confidence); reset_receiver(); }
             break;
-        case State::Sync1:
-            if (std::abs(rel - symbol_sign_ * 16) <= 2) state_ = State::Down0;
+        }
+        case State::Sync1: {
+            const int sync1 = static_cast<int>(sync_word_ & 0x0f) * 8;
+            if (std::abs(rel - symbol_sign_ * sync1) <= 2) state_ = State::Down0;
             else { diagnostic(2, rel, confidence); reset_receiver(); }
             break;
+        }
         case State::Down0:
             if (down_peak > 0 && confidence >= 45) state_ = State::Down1;
             else { diagnostic(3, bi, confidence); reset_receiver(); }
@@ -290,24 +299,152 @@ void LoRaRxProcessor::decode_packet() {
     const size_t needed=(payload_size_+(has_crc_?2:0))*2;
     const size_t byte_count=needed/2;
     uint8_t nibbles[504]{}; size_t nc=0, so=8; int wo=0;
+    int previous_delta = 0;
+    const int modulus = 1 << sf_;
     while (nc < needed && so + 4 + coding_rate_ <= symbol_count_) {
-        uint16_t corrected[8]{}; uint8_t words[12]{};
-        const int modulus = 1 << sf_;
-        for (size_t i = 0; i < 4 + coding_rate_; ++i) {
-            int v = static_cast<int>(symbols_[so+i]) + data_bin_correction_;
-            v %= modulus; if (v < 0) v += modulus;
-            corrected[i] = static_cast<uint16_t>(v);
+        uint8_t words[12]{}, best_words[12]{};
+        uint16_t best_score = 0xffff;
+        int best_delta = previous_delta;
+        // Fractional timing/CFO can move the optimum FFT bin by one count as
+        // a frame progresses. Select a small per-block correction using the
+        // protected Hamming codewords instead of forcing the header offset on
+        // the complete payload.
+        for (int delta = -2; delta <= 2; ++delta) {
+            uint16_t corrected[8]{};
+            for (size_t i = 0; i < 4 + coding_rate_; ++i) {
+                int v = static_cast<int>(symbols_[so+i]) + data_bin_correction_ + delta;
+                v %= modulus; if (v < 0) v += modulus;
+                corrected[i] = static_cast<uint16_t>(v);
+            }
+            deinterleave(corrected, words, sf_, coding_rate_);
+            whiten(words, sf_, wo, coding_rate_);
+            uint16_t score = 0;
+            for (size_t i = 0; i < sf_; ++i) {
+                uint8_t error_distance = 0;
+                fec_nibble(words[i], coding_rate_, &error_distance);
+                score += error_distance;
+            }
+            // With CR 4/5, parity scores often tie. Prefer continuity with
+            // the preceding payload block instead of whichever candidate
+            // happened to be visited first.
+            if (score < best_score ||
+                (score == best_score &&
+                 std::abs(delta - previous_delta) <
+                     std::abs(best_delta - previous_delta))) {
+                best_score = score;
+                best_delta = delta;
+                std::memcpy(best_words, words, sf_);
+            }
         }
-        deinterleave(corrected, words, sf_, coding_rate_);
-        whiten(words, sf_, wo, coding_rate_);
-        for (size_t i=0;i<sf_ && nc<needed;++i) nibbles[nc++]=fec_nibble(words[i],coding_rate_);
+        previous_delta = best_delta;
+        for (size_t i=0;i<sf_ && nc<needed;++i)
+            nibbles[nc++]=fec_nibble(best_words[i],coding_rate_);
         wo += sf_; so += 4 + coding_rate_;
     }
     if (nc < needed) return;
     uint8_t bytes[252]{};
     for (size_t i=0;i<byte_count;++i) bytes[i]=static_cast<uint8_t>(nibbles[i*2] | nibbles[i*2+1]<<4);
-    const uint16_t crc=sx_crc(bytes,payload_size_);
-    const bool valid=!has_crc_ || (bytes[payload_size_]==(crc&255) && bytes[payload_size_+1]==(crc>>8));
+    uint16_t crc=sx_crc(bytes,payload_size_);
+    bool valid=!has_crc_ || (bytes[payload_size_]==(crc&255) && bytes[payload_size_+1]==(crc>>8));
+
+    // A short packet often has one stable residual frequency offset. If the
+    // locally tracked path missed the CRC, retry the complete payload at each
+    // nearby constant bin and let the packet CRC select an unambiguous path.
+    if (!valid && has_crc_) {
+        uint8_t trial_nibbles[504]{};
+        uint8_t trial_bytes[252]{};
+        for (int delta = -3; delta <= 3 && !valid; ++delta) {
+            size_t trial_nc = 0, trial_so = 8;
+            int trial_wo = 0;
+            while (trial_nc < needed &&
+                   trial_so + 4 + coding_rate_ <= symbol_count_) {
+                uint16_t corrected[8]{};
+                uint8_t trial_words[12]{};
+                for (size_t i = 0; i < 4 + coding_rate_; ++i) {
+                    int v = static_cast<int>(symbols_[trial_so + i]) +
+                            data_bin_correction_ + delta;
+                    v %= modulus;
+                    if (v < 0) v += modulus;
+                    corrected[i] = static_cast<uint16_t>(v);
+                }
+                deinterleave(corrected, trial_words, sf_, coding_rate_);
+                whiten(trial_words, sf_, trial_wo, coding_rate_);
+                for (size_t i = 0; i < sf_ && trial_nc < needed; ++i)
+                    trial_nibbles[trial_nc++] =
+                        fec_nibble(trial_words[i], coding_rate_);
+                trial_wo += sf_;
+                trial_so += 4 + coding_rate_;
+            }
+            if (trial_nc < needed) continue;
+            for (size_t i = 0; i < byte_count; ++i)
+                trial_bytes[i] = static_cast<uint8_t>(
+                    trial_nibbles[i * 2] | trial_nibbles[i * 2 + 1] << 4);
+            crc = sx_crc(trial_bytes, payload_size_);
+            if (trial_bytes[payload_size_] == (crc & 255) &&
+                trial_bytes[payload_size_ + 1] == (crc >> 8)) {
+                std::memcpy(bytes, trial_bytes, byte_count);
+                valid = true;
+            }
+        }
+    }
+
+    // CR 4/5 cannot reliably choose a bin from parity alone. For short
+    // packets, pre-decode all five nearby choices per interleaving block and
+    // exhaustively test their combinations against the packet CRC. Nine
+    // blocks is at most 5^9 candidates and keeps runtime and RAM bounded.
+    if (!valid && has_crc_ && coding_rate_ == 1) {
+        const size_t block_count = (needed + sf_ - 1) / sf_;
+        if (block_count <= 9) {
+            uint8_t variants[9][5][12]{};
+            for (size_t block = 0; block < block_count; ++block) {
+                const size_t block_so = 8 + block * (4 + coding_rate_);
+                for (int choice = 0; choice < 5; ++choice) {
+                    uint16_t corrected[8]{};
+                    const int delta = choice - 2;
+                    for (size_t i = 0; i < 4 + coding_rate_; ++i) {
+                        int v = static_cast<int>(symbols_[block_so + i]) +
+                                data_bin_correction_ + delta;
+                        v %= modulus;
+                        if (v < 0) v += modulus;
+                        corrected[i] = static_cast<uint16_t>(v);
+                    }
+                    deinterleave(corrected, variants[block][choice], sf_,
+                                 coding_rate_);
+                    whiten(variants[block][choice], sf_,
+                           static_cast<int>(block * sf_), coding_rate_);
+                    for (size_t i = 0; i < sf_; ++i)
+                        variants[block][choice][i] =
+                            fec_nibble(variants[block][choice][i], coding_rate_);
+                }
+            }
+
+            uint32_t combinations = 1;
+            for (size_t i = 0; i < block_count; ++i) combinations *= 5;
+            uint8_t search_nibbles[504]{};
+            uint8_t search_bytes[252]{};
+            for (uint32_t candidate = 0; candidate < combinations && !valid;
+                 ++candidate) {
+                uint32_t digits = candidate;
+                size_t out = 0;
+                for (size_t block = 0; block < block_count; ++block) {
+                    const uint8_t choice = static_cast<uint8_t>(digits % 5);
+                    digits /= 5;
+                    for (size_t i = 0; i < sf_ && out < needed; ++i)
+                        search_nibbles[out++] = variants[block][choice][i];
+                }
+                for (size_t i = 0; i < byte_count; ++i)
+                    search_bytes[i] = static_cast<uint8_t>(
+                        search_nibbles[i * 2] |
+                        search_nibbles[i * 2 + 1] << 4);
+                crc = sx_crc(search_bytes, payload_size_);
+                if (search_bytes[payload_size_] == (crc & 255) &&
+                    search_bytes[payload_size_ + 1] == (crc >> 8)) {
+                    std::memcpy(bytes, search_bytes, byte_count);
+                    valid = true;
+                }
+            }
+        }
+    }
     std::memcpy(shared_memory.bb_data.data, bytes, payload_size_);
     if (valid) {
         event_.type=lora_app::EventMessage::Type::Packet; event_.value=payload_size_; event_.confidence=255;
@@ -319,7 +456,8 @@ void LoRaRxProcessor::on_message(const Message* const message) {
     if (message->id != Message::ID::TestAppPacket) return;
     const auto& c=*reinterpret_cast<const lora_app::ConfigMessage*>(message);
     if (c.command != lora_app::Command::ConfigureRx || c.sf < 7 || c.sf > 12) return;
-    sf_=c.sf; symbol_samples_=(uint32_t{1}<<sf_)*lora_app::oversample; fft_size_=sf_==7?128:256;
+    sf_=c.sf; sync_word_=c.sync;
+    symbol_samples_=(uint32_t{1}<<sf_)*lora_app::oversample; fft_size_=sf_==7?128:256;
     fft_stride_=symbol_samples_/fft_size_; configured_=true; max_confidence_=0; telemetry_symbols_=0; reset_receiver();
     raw_decimation_phase_=0;
 }

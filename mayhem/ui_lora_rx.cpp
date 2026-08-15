@@ -1,5 +1,4 @@
 #include "ui_lora_rx.hpp"
-
 #include "baseband_api.hpp"
 #include "ch.h"
 #include "core_control.hpp"
@@ -8,7 +7,6 @@
 #include "receiver_model.hpp"
 #include "string_format.hpp"
 #include "ui_spectrum.hpp"
-
 
 using namespace portapack;
 
@@ -48,12 +46,20 @@ LoRaRxView::LoRaRxView(NavigationView& nav) : nav_{nav} {
     receiver_model.set_baseband_bandwidth(filter_bandwidth_for_sampling_rate(lora_app::sample_rate));
     receiver_model.set_modulation(ReceiverModel::Mode::Capture);
     receiver_model.enable();
+    // 32/32 dB clips a nearby +10 dBm LoRa transmitter (measured peaks near
+    // 0 dBFS). Conservative defaults preserve chirp shape; both values remain
+    // adjustable from the on-screen gain fields for weak remote transmitters.
+    receiver_model.set_lna(32);
+    receiver_model.set_vga(16);
+    lna_.set_value(32);
+    vga_.set_value(16);
     configure();
-    console_.writeln("RX FIX10 FAST DECODER");
+    console_.writeln("LoRaWAN RAW TEST");
 }
 
 void LoRaRxView::configure() {
-    const lora_app::ConfigMessage message{lora_app::Command::ConfigureRx, sf_, 1, 0x12};
+    const lora_app::ConfigMessage message{
+        lora_app::Command::ConfigureRx, sf_, 1, 0x34};
     if (send_config(message))
         activity_.set("Listening SF" + to_string_dec_uint(sf_));
     else
@@ -77,8 +83,8 @@ void LoRaRxView::on_event(const lora_app::EventMessage& event) {
     if (event.type == lora_app::EventMessage::Type::Packet) {
         ++detections_;
         activity_.set("Packet " + to_string_dec_uint(event.value) + " B");
-        std::string text;
         const auto length = std::min<size_t>(event.value, sizeof(shared_memory.bb_data.data));
+        std::string text;
         for (size_t i = 0; i < length; ++i) {
             const char c = static_cast<char>(shared_memory.bb_data.data[i]);
             text.push_back(c >= 32 && c <= 126 ? c : '.');

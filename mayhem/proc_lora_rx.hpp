@@ -21,6 +21,7 @@ class LoRaRxProcessor : public BasebandProcessor {
     void diagnostic(uint8_t stage, int value, uint8_t confidence);
     enum class State : uint8_t { Search, Sync0, Sync1, Down0, Down1, Quarter, Data };
     uint8_t sf_{7};
+    uint8_t sync_word_{0x12};
     uint32_t symbol_samples_{1024};
     uint32_t sample_index_{0};
     uint8_t raw_decimation_phase_{0};

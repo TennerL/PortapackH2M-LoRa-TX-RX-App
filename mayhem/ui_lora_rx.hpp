@@ -14,7 +14,7 @@ class LoRaRxView : public View {
     explicit LoRaRxView(NavigationView& nav);
     ~LoRaRxView();
     void focus() override;
-    std::string title() const override { return "LoRa RX FIX5"; }
+    std::string title() const override { return "LoRaWAN RX"; }
 
    private:
     void configure();
